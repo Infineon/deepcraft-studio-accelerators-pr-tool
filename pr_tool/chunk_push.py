@@ -13,6 +13,8 @@ time (``pr-tool-chunks/<branch>/<account>-<UTC time>``), so two runs never share
 one. A run that is interrupted can leave its side branch behind. A later run of
 the same project removes those once they are a day old. A younger side branch may
 belong to a run that is still going, so the user is asked before it is deleted.
+The one exception is a retry inside the same run: it removes the side branches its
+own earlier attempts made, without asking.
 
 The functions that take ``git`` expect the tool's ``Cli.git``; everything else
 only builds arguments or reads text.
@@ -22,10 +24,11 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from subprocess import DEVNULL, PIPE
+from typing import NamedTuple
 
 OPEN_PR_STATE = 'OPEN'
 # Project branches are named after folders, so they never contain a slash. A side
@@ -89,12 +92,15 @@ def sort_leftover_staging_branches(
     *,
     now: datetime,
     max_age: timedelta = STAGING_MAX_AGE,
+    own: Collection[str] = (),
 ) -> tuple[list[str], list[str]]:
     """Split the side branches of ``branch_name`` into ``(stale, recent)``.
 
-    ``stale`` are the ones no live run can still be using: older than ``max_age``.
-    ``recent`` are the rest, which the user is asked about before deletion. The
-    bare ``pr-tool-chunks/<branch>`` of an earlier naming scheme is always stale,
+    ``stale`` are the ones no live run can still be using: older than ``max_age``,
+    or named in ``own``. ``own`` holds the side branches made by earlier attempts
+    of the run that is asking, which are dead whatever their age. ``recent`` are
+    the rest, which the user is asked about before deletion. The bare
+    ``pr-tool-chunks/<branch>`` of an earlier naming scheme is always stale,
     because it would block every new side branch under it. Only this project's
     prefix is matched, so another project's side branches are never included.
     """
@@ -107,7 +113,7 @@ def sort_leftover_staging_branches(
             stale.append(name)
         elif name.startswith(f'{prefix}/'):
             made = staging_timestamp(name)
-            if made is not None and now - made > max_age:
+            if name in own or (made is not None and now - made > max_age):
                 stale.append(name)
             else:
                 recent.append(name)
@@ -162,34 +168,49 @@ def delete_staging_branch(
     return False
 
 
+class LeftoverCleanup(NamedTuple):
+    """What ``remove_leftover_staging_branches`` did with the branches it chose to delete."""
+
+    removed: list[str]
+    # Chosen for deletion, but still on the fork after the attempt.
+    failed: list[str]
+
+
 def remove_leftover_staging_branches(
     git: GitRunner,
     branch_name: str,
     *,
     confirm_recent: Callable[[list[str]], bool],
+    own: Collection[str] = (),
     now: datetime | None = None,
     max_age: timedelta = STAGING_MAX_AGE,
-) -> list[str]:
-    """Delete the side branches of this project left by earlier runs; return their names.
+) -> LeftoverCleanup:
+    """Delete the side branches of this project left by earlier runs.
 
-    Stale branches are deleted. If there are recent ones, ``confirm_recent`` is
-    called with their names, and they are deleted only when it returns True.
-    Best effort: a branch that cannot be listed or deleted is skipped and the
-    run goes on, because the leftover branch does no harm.
+    Stale branches are deleted, and so are the ones named in ``own``: side branches
+    that earlier attempts of this same run made and abandoned, such as before a
+    network retry. If there are recent ones, ``confirm_recent`` is called with
+    their names, and they are deleted only when it returns True.
+    Best effort: a branch that cannot be listed is skipped, and one that cannot be
+    deleted is reported in ``failed``. The run goes on either way, because a
+    leftover branch does no harm.
     """
     output = git(list_staging_args(branch_name), stdout=PIPE, check=False, quiet_stderr=True)
     refs = parse_ls_remote_refs(output if isinstance(output, str) else '')
     stale, recent = sort_leftover_staging_branches(
-        refs, branch_name, now=now or utc_now(), max_age=max_age,
+        refs, branch_name, now=now or utc_now(), max_age=max_age, own=own,
     )
     to_delete = list(stale)
     if recent and confirm_recent(recent):
         to_delete.extend(recent)
-    removed = []
+    removed: list[str] = []
+    failed: list[str] = []
     for name in to_delete:
         if delete_staging_branch(git, name, attempts=1):
             removed.append(name)
-    return removed
+        else:
+            failed.append(name)
+    return LeftoverCleanup(removed, failed)
 
 
 def should_stage_chunks(pr_state: str | None, push_count: int) -> bool:

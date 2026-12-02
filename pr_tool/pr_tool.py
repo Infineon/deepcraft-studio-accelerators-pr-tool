@@ -522,6 +522,19 @@ def _upstream_url(target_repo) -> str:
     return f'{HOST}/{target_repo.base_repo}'
 
 
+def _print_staging_delete_commands(
+    user: str, target_repo, staging_branches: list[str], gh_executable: str,
+) -> None:
+    """Print the ``gh`` command that deletes each side branch from the fork."""
+    print('  To delete it now, run:' if len(staging_branches) == 1 else '  To delete them now, run:')
+    for staging_branch in staging_branches:
+        print(
+            f'      gh api -X DELETE repos/{user}/{target_repo.repo_name}'
+            f'/git/refs/heads/{staging_branch}',
+        )
+    print(f'  {ICON_INFO} If gh is not on your PATH, use {gh_executable} instead of gh.')
+
+
 def print_staging_branch_left(user: str, target_repo, staging_branch: str, gh_executable: str) -> None:
     """Say that the pull request is updated but its temporary branch is still on the fork."""
     print()
@@ -530,12 +543,27 @@ def print_staging_branch_left(user: str, target_repo, staging_branch: str, gh_ex
     print(f'  "{staging_branch}" could not be deleted from your fork.')
     print('=' * 60)
     print(f'  {ICON_INFO} It does no harm. The next run of the tool asks whether to remove it.')
-    print('  To delete it now, run:')
+    _print_staging_delete_commands(user, target_repo, [staging_branch], gh_executable)
+    print('=' * 60)
+    print()
+
+
+def print_leftover_branches_kept(
+    user: str, target_repo, staging_branches: list[str], gh_executable: str,
+) -> None:
+    """Say that side branches from earlier runs could not be deleted before this run."""
+    count = len(staging_branches)
+    print()
+    print('=' * 60)
     print(
-        f'      gh api -X DELETE repos/{user}/{target_repo.repo_name}'
-        f'/git/refs/heads/{staging_branch}',
+        f'  {ICON_WARNING} Could not delete {count} side branch{"es" if count != 1 else ""}'
+        ' left by earlier runs:',
     )
-    print(f'  {ICON_INFO} If gh is not on your PATH, use {gh_executable} instead of gh.')
+    for staging_branch in staging_branches:
+        print(f'      {staging_branch}')
+    print('=' * 60)
+    print(f'  {ICON_INFO} They do no harm, and this run goes on. A later run tries again.')
+    _print_staging_delete_commands(user, target_repo, staging_branches, gh_executable)
     print('=' * 60)
     print()
 
@@ -1137,6 +1165,9 @@ else:
 
 cli.git_dir = git_dir = project_path.parent / GIT_DIR / target_repo.key / project_name
 tool_exit_code = 0
+# Side branches this run made on the fork. A network retry starts over from a new
+# clone and removes the ones its failed attempts left behind.
+own_staging_branches: list[str] = []
 try:  # Always remove git_dir after this block
     while True:
         reset_git_scratch(git_dir)
@@ -1341,15 +1372,24 @@ try:  # Always remove git_dir after this block
                             'An open pull request is updated once, after every chunk is on your fork.',
                         )
                         # Side branches left by earlier runs of this project are removed
-                        # before this run starts. Recent ones need the user's go-ahead.
-                        removed = remove_leftover_staging_branches(
-                            git, branch_name, confirm_recent=ask_about_recent_staging_branches,
+                        # before this run starts. Recent ones need the user's go-ahead,
+                        # except those that earlier attempts of this run made.
+                        cleanup = remove_leftover_staging_branches(
+                            git, branch_name,
+                            confirm_recent=ask_about_recent_staging_branches,
+                            own=own_staging_branches,
                         )
-                        if removed:
+                        if cleanup.removed:
                             cli.progress(
-                                f'Removed {len(removed)} leftover side branch'
-                                f'{"es" if len(removed) != 1 else ""} from earlier runs.',
+                                f'Removed {len(cleanup.removed)} leftover side branch'
+                                f'{"es" if len(cleanup.removed) != 1 else ""} from earlier runs.',
                             )
+                        if cleanup.failed:
+                            print_leftover_branches_kept(
+                                user, target_repo, cleanup.failed, cli.gh_executable,
+                            )
+                        # Recorded before the first push, so a failed attempt is covered.
+                        own_staging_branches.append(push_plan.staging_branch)
                     for index, (label, group) in enumerate(commit_batches, start=1):
                         cli.progress_bar(
                             index - 1,

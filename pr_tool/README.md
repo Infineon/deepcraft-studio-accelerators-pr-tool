@@ -311,7 +311,10 @@ What happens under the hood:
 the next run of the tool starts a staged push, it removes the side branches of
 the same project that are more than 24 hours old. A younger one may belong to
 a run that is still going, so the tool lists it and asks whether to delete it.
-If you answer no, it stays on the fork.
+If you answer no, it stays on the fork. When you retry after a network failure,
+the retry deletes the side branch its own failed attempt left, without asking.
+A leftover branch the tool cannot delete is listed with the `gh` command that
+removes it, and the run goes on.
 4. If a pull request is already **open** for that branch, the tool simply
    **opens it in your browser** &ndash; no new PR is created.
 
