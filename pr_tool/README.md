@@ -302,10 +302,16 @@ What happens under the hood:
    runs.
 3. Only the diff against your previous push is committed and pushed (file
    additions, modifications, and deletions are all handled). When that diff
-   is split into several chunks, each chunk is pushed to a `pr-tool-chunks/<branch>`
-   side branch. The pull request branch is updated once, after the last
-   chunk, and the side branch is then deleted. A single chunk goes straight
-   to the branch, and so does a branch with no open pull request.
+   is split into several chunks, each chunk is pushed to a side branch named
+   `pr-tool-chunks/<branch>/<your-account>-<UTC time>`. The pull request branch
+   is updated once, after the last chunk, and the side branch is then deleted.
+   A single chunk goes straight to the branch, and so does a branch with no
+   open pull request. If the side branch cannot be deleted, the pull request
+   is still updated and the tool prints the `gh` command that removes it. When
+the next run of the tool starts a staged push, it removes the side branches of
+the same project that are more than 24 hours old. A younger one may belong to
+a run that is still going, so the tool lists it and asks whether to delete it.
+If you answer no, it stays on the fork.
 4. If a pull request is already **open** for that branch, the tool simply
    **opens it in your browser** &ndash; no new PR is created.
 

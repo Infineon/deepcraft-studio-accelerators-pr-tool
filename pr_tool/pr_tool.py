@@ -9,7 +9,12 @@ from subprocess import PIPE, CalledProcessError, DEVNULL
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from chunk_push import ChunkPushPlan, direct_push_args
+from chunk_push import (
+    ChunkPushPlan,
+    delete_staging_branch,
+    direct_push_args,
+    remove_leftover_staging_branches,
+)
 from cli import (
     Cli,
     called_process_error_text,
@@ -515,6 +520,43 @@ def _fork_url(user: str, target_repo) -> str:
 
 def _upstream_url(target_repo) -> str:
     return f'{HOST}/{target_repo.base_repo}'
+
+
+def print_staging_branch_left(user: str, target_repo, staging_branch: str, gh_executable: str) -> None:
+    """Say that the pull request is updated but its temporary branch is still on the fork."""
+    print()
+    print('=' * 60)
+    print(f'  {ICON_WARNING} The pull request was updated, but the temporary branch')
+    print(f'  "{staging_branch}" could not be deleted from your fork.')
+    print('=' * 60)
+    print(f'  {ICON_INFO} It does no harm. The next run of the tool asks whether to remove it.')
+    print('  To delete it now, run:')
+    print(
+        f'      gh api -X DELETE repos/{user}/{target_repo.repo_name}'
+        f'/git/refs/heads/{staging_branch}',
+    )
+    print(f'  {ICON_INFO} If gh is not on your PATH, use {gh_executable} instead of gh.')
+    print('=' * 60)
+    print()
+
+
+def ask_about_recent_staging_branches(names: list[str]) -> bool:
+    """Ask before deleting side branches younger than a day; True means delete them."""
+    print()
+    print('=' * 60)
+    print(f'  {ICON_WARNING} These side branches are less than 24 hours old:')
+    for name in names:
+        print(f'      {name}')
+    print(f'  {ICON_INFO} They may be left by an earlier run, or belong to a run still going.')
+    print('=' * 60)
+    question = (
+        'Do you want to delete those or not? '
+        'Be aware that you might delete branches involved in ongoing processes.'
+    )
+    if confirm(question):
+        return True
+    print(f'  {ICON_INFO} Left in place.')
+    return False
 
 
 def _fork_git_url(user: str, target_repo) -> str:
@@ -1291,14 +1333,23 @@ try:  # Always remove git_dir after this block
                         f'{"s" if count != 1 else ""}...',
                     )
                     push_plan = ChunkPushPlan.create(
-                        branch_name, pr_state, count, branch_was_reset=branch_was_reset,
+                        branch_name, pr_state, count,
+                        actor=user, branch_was_reset=branch_was_reset,
                     )
                     if push_plan.staged:
                         cli.progress(
                             'An open pull request is updated once, after every chunk is on your fork.',
                         )
-                        # A side branch left by an interrupted run starts from scratch.
-                        git(push_plan.delete_staging_args, check=False, quiet_stderr=True)
+                        # Side branches left by earlier runs of this project are removed
+                        # before this run starts. Recent ones need the user's go-ahead.
+                        removed = remove_leftover_staging_branches(
+                            git, branch_name, confirm_recent=ask_about_recent_staging_branches,
+                        )
+                        if removed:
+                            cli.progress(
+                                f'Removed {len(removed)} leftover side branch'
+                                f'{"es" if len(removed) != 1 else ""} from earlier runs.',
+                            )
                     for index, (label, group) in enumerate(commit_batches, start=1):
                         cli.progress_bar(
                             index - 1,
@@ -1323,7 +1374,12 @@ try:  # Always remove git_dir after this block
                     if push_plan.staged:
                         cli.progress('Updating the open pull request...')
                         git(push_plan.final_push_args)
-                        git(push_plan.delete_staging_args, check=False, quiet_stderr=True)
+                        # The pull request is already updated; a leftover branch must
+                        # not fail the submission.
+                        if not delete_staging_branch(git, push_plan.staging_branch):
+                            print_staging_branch_left(
+                                user, target_repo, push_plan.staging_branch, cli.gh_executable,
+                            )
                     pushed_changes = True
                 elif diff_names_deleted:
                     cli.progress('Pushing deletions...')
