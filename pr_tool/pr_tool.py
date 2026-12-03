@@ -9,11 +9,27 @@ from subprocess import PIPE, CalledProcessError, DEVNULL
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from chunk_push import (
+    OPEN_PR_STATE,
+    ChunkPushPlan,
+    abandon_staging_branches,
+    delete_staging_branch,
+    direct_push_args,
+    remove_leftover_staging_branches,
+)
 from cli import (
     Cli,
     called_process_error_text,
     is_network_error,
+    print_header,
     print_network_failure,
+)
+from push_failure import print_pull_request_failure
+from staging_messages import (
+    ask_about_recent_staging_branches,
+    print_abandoned_branches,
+    print_leftover_branches_kept,
+    print_staging_branch_left,
 )
 from constants import (
     BASE_REPO_OWNER,
@@ -188,14 +204,6 @@ def ensure_fork_matches_upstream(user, target_repo) -> None:
         print('=' * 60)
         print()
         sys.exit(1)
-
-
-def print_header(title: str, *, icon: str = '') -> None:
-    sep = '=' * 60
-    label = f'{icon} {title}' if icon else title
-    print(f'\n{sep}')
-    print(f'  {label}')
-    print(sep)
 
 
 def _readme_status(target_repo, project_path: Path) -> str:
@@ -514,6 +522,16 @@ def _fork_url(user: str, target_repo) -> str:
 
 def _upstream_url(target_repo) -> str:
     return f'{HOST}/{target_repo.base_repo}'
+
+
+def _fork_git_url(user: str, target_repo) -> str:
+    """HTTPS clone URL of the fork, with the account name included.
+
+    Naming the account in the URL lets Git Credential Manager use that account's
+    stored sign-in. Without it, each push may prompt for an account choice when
+    several GitHub accounts are signed in. The URL carries no password or token.
+    """
+    return HOST.replace('://', f'://{user}@', 1) + f'/{user}/{target_repo.repo_name}.git'
 
 
 def open_url_in_browser(url: str) -> bool:
@@ -1084,6 +1102,12 @@ else:
 
 cli.git_dir = git_dir = project_path.parent / GIT_DIR / target_repo.key / project_name
 tool_exit_code = 0
+# Side branches this run made on the fork. A network retry starts over from a new
+# clone and removes the ones its failed attempts left behind.
+own_staging_branches: list[str] = []
+# True once a push has changed the pull request's branch on the fork. Kept across
+# retries, since an earlier attempt may have updated it.
+pr_branch_updated = False
 try:  # Always remove git_dir after this block
     while True:
         reset_git_scratch(git_dir)
@@ -1099,7 +1123,7 @@ try:  # Always remove git_dir after this block
                 with cli.busy('Cloning your fork (partial clone; large forks take a while)'):
                     git(['clone', '--no-checkout', '--depth', '1', '--no-single-branch', '--filter=blob:none',
                          f'--separate-git-dir={git_dir}',
-                         f'{HOST}/{user}/{target_repo.repo_name}.git', tmpdir])
+                         _fork_git_url(user, target_repo), tmpdir])
                 cli.progress('Configuring local git and sparse checkout...')
                 git(['remote', 'add', '-t', MAIN_BRANCH, 'upstream', target_repo.base_repo_url])
                 git(['config', 'advice.updateSparsePath', 'false'])
@@ -1123,6 +1147,7 @@ try:  # Always remove git_dir after this block
                         check=False,
                         stdout=DEVNULL,
                     ) == 2
+                pr_state = None
                 if not branch_is_new:
                     cli.progress('Checking pull-request state for this branch...')
                     pr_state = _usable_gh_string(
@@ -1163,11 +1188,9 @@ try:  # Always remove git_dir after this block
                         published = ' and '.join(staged.splitlines())
                         cli.progress(f'Committing {published}...')
                         git(['commit', '--quiet', '--no-verify', '-m', f'{commit_verb} {published}'])
-                        push_args = ['push', '-u', 'origin', 'HEAD']
-                        if branch_was_reset:
-                            push_args.insert(1, '--force-with-lease')
                         cli.progress(f'Pushing {published} to GitHub...')
-                        git(push_args)
+                        git(direct_push_args(force_with_lease=branch_was_reset))
+                        pr_branch_updated = pr_branch_updated or pr_state == OPEN_PR_STATE
                         metadata_pushed = True
 
             # The scratch clone above was deleted with its TemporaryDirectory. Later gh
@@ -1281,6 +1304,33 @@ try:  # Always remove git_dir after this block
                         f'Pushing {file_total} file(s) in {count} commit'
                         f'{"s" if count != 1 else ""}...',
                     )
+                    push_plan = ChunkPushPlan.create(
+                        branch_name, pr_state, count,
+                        actor=user, branch_was_reset=branch_was_reset,
+                    )
+                    if push_plan.staged:
+                        cli.progress(
+                            'An open pull request is updated once, after every chunk is on your fork.',
+                        )
+                        # Side branches left by earlier runs of this project are removed
+                        # before this run starts. Recent ones need the user's go-ahead,
+                        # except those that earlier attempts of this run made.
+                        cleanup = remove_leftover_staging_branches(
+                            git, branch_name,
+                            confirm_recent=ask_about_recent_staging_branches,
+                            own=own_staging_branches,
+                        )
+                        if cleanup.removed:
+                            cli.progress(
+                                f'Removed {len(cleanup.removed)} leftover side branch'
+                                f'{"es" if len(cleanup.removed) != 1 else ""} from earlier runs.',
+                            )
+                        if cleanup.failed:
+                            print_leftover_branches_kept(
+                                user, target_repo, cleanup.failed, cli.gh_executable,
+                            )
+                        # Recorded before the first push, so a failed attempt is covered.
+                        own_staging_branches.append(push_plan.staging_branch)
                     for index, (label, group) in enumerate(commit_batches, start=1):
                         cli.progress_bar(
                             index - 1,
@@ -1293,25 +1343,33 @@ try:  # Always remove git_dir after this block
                             f'{"s" if len(group) != 1 else ""})...',
                         )
                         git(['commit', '--quiet', '--no-verify', '-m', f'{commit_verb} {label}'])
-                        cli.progress(f'Pushing {label} to GitHub (please wait)...')
-                        push_args = ['push', '-u', 'origin', 'HEAD']
-                        if branch_was_reset:
-                            push_args.insert(1, '--force-with-lease')
-                        git(push_args)
+                        where = 'a side branch' if push_plan.staged else 'GitHub'
+                        cli.progress(f'Pushing {label} to {where} (please wait)...')
+                        git(push_plan.chunk_push_args)
+                        if not push_plan.staged:
+                            pr_branch_updated = pr_branch_updated or pr_state == OPEN_PR_STATE
                         cli.progress_bar(
                             index,
                             count,
                             f'Finished {label}',
                             final=True,
                         )
+                    if push_plan.staged:
+                        cli.progress('Updating the open pull request...')
+                        git(push_plan.final_push_args)
+                        pr_branch_updated = pr_branch_updated or pr_state == OPEN_PR_STATE
+                        # The pull request is already updated; a leftover branch must
+                        # not fail the submission.
+                        if not delete_staging_branch(git, push_plan.staging_branch):
+                            print_staging_branch_left(
+                                user, target_repo, push_plan.staging_branch, cli.gh_executable,
+                            )
                     pushed_changes = True
                 elif diff_names_deleted:
                     cli.progress('Pushing deletions...')
                     git(['commit', '--quiet', '-m', 'Delete files'])
-                    push_args = ['push', '-u', 'origin', 'HEAD']
-                    if branch_was_reset:
-                        push_args.insert(1, '--force-with-lease')
-                    git(push_args)
+                    git(direct_push_args(force_with_lease=branch_was_reset))
+                    pr_branch_updated = pr_branch_updated or pr_state == OPEN_PR_STATE
                     pushed_changes = True
                 else:
                     pushed_changes = False
@@ -1353,23 +1411,23 @@ try:  # Always remove git_dir after this block
             if offer_network_retry('cloning or pushing your project', exc):
                 cli.progress('Retrying clone and push...')
                 continue
-            print_header('Pull Request Failed', icon=ICON_ERROR)
-            print(f'  {ICON_ERROR} Something went wrong while creating/updating the PR.')
-            print(f'  {ICON_ERROR} Error: {exc}')
-            print()
-            print(f'  {ICON_WARNING} Some or all of your project may already have been')
-            print('  pushed to your fork/branch before this failure. That is normal')
-            print('  when the tool pushes in multiple commits.')
-            print(f'  {ICON_INFO} Re-running on the same project is safe — it will')
-            print('  only push what is still missing and open/reuse the PR.')
-            print(f'  {ICON_INFO} Check your fork on GitHub if you want to confirm')
-            print('  what is already there.')
-            print()
+            print_pull_request_failure(exc, pr_branch_updated)
+            if own_staging_branches:
+                # The clone directory is already gone, so run git from the project folder.
+                cli.cwd = project_path.parent
+                with cli.busy('Removing the temporary branch from your fork'):
+                    left = abandon_staging_branches(git, own_staging_branches)
+                print_abandoned_branches(user, target_repo, own_staging_branches, left, cli.gh_executable)
             tool_exit_code = 1
             break
 except KeyboardInterrupt:
     print_header('Process Aborted', icon=ICON_ABORT)
     print(f'  {ICON_ABORT} Interrupted by user (Ctrl+C).')
+    print()
+    # The clone directory is already gone, so run git from the project folder.
+    cli.cwd = project_path.parent
+    left = abandon_staging_branches(git, own_staging_branches)
+    print_abandoned_branches(user, target_repo, own_staging_branches, left, cli.gh_executable)
     print(f'  {ICON_INFO} Temporary git state will be cleaned up next...')
     print()
     tool_exit_code = 130
