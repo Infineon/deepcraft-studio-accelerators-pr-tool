@@ -314,7 +314,9 @@ a run that is still going, so the tool lists it and asks whether to delete it.
 If you answer no, it stays on the fork. When you retry after a network failure,
 the retry deletes the side branch its own failed attempt left, without asking.
 A leftover branch the tool cannot delete is listed with the `gh` command that
-removes it, and the run goes on.
+removes it, and the run goes on. If you press Ctrl+C, or the run fails and you do
+not retry, the tool first removes the side branches this run made, with one
+attempt each, or lists them with the `gh` command if it cannot.
 4. If a pull request is already **open** for that branch, the tool simply
    **opens it in your browser** &ndash; no new PR is created.
 

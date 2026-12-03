@@ -168,6 +168,23 @@ def delete_staging_branch(
     return False
 
 
+def abandon_staging_branches(git: GitRunner, branches: list[str]) -> list[str]:
+    """Delete side branches of a run that was interrupted, one attempt each; return the ones left.
+
+    Used on Ctrl+C, so it does not wait between attempts. A delete that is itself
+    interrupted stops the loop, and every branch not yet tried is returned as left.
+    """
+    left: list[str] = []
+    for position, name in enumerate(branches):
+        try:
+            if not delete_staging_branch(git, name, attempts=1):
+                left.append(name)
+        except KeyboardInterrupt:
+            left.extend(branches[position:])
+            break
+    return left
+
+
 class LeftoverCleanup(NamedTuple):
     """What ``remove_leftover_staging_branches`` did with the branches it chose to delete."""
 

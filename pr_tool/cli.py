@@ -65,6 +65,14 @@ def called_process_error_text(exc: CalledProcessError) -> str:
     return str(exc)
 
 
+def print_header(title: str, *, icon: str = '') -> None:
+    sep = '=' * 60
+    label = f'{icon} {title}' if icon else title
+    print(f'\n{sep}')
+    print(f'  {label}')
+    print(sep)
+
+
 def print_network_failure(action: str, detail: str) -> None:
     """Explain a GitHub connectivity failure in plain language."""
     print()
