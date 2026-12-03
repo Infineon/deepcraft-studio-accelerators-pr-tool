@@ -21,6 +21,16 @@ def _print_staging_delete_commands(
     print(f'  {ICON_INFO} If gh is not on your PATH, use {gh_executable} instead of gh.')
 
 
+def _print_later_run_note(count: int) -> None:
+    """Say what a later run does with side branches that are still on the fork."""
+    if count == 1:
+        print(f'  {ICON_INFO} A later run of the tool removes it. It asks first if the branch is')
+        print('  less than 24 hours old, since another run may still be using it.')
+    else:
+        print(f'  {ICON_INFO} A later run of the tool removes them. It asks first about the')
+        print('  branches less than 24 hours old, since another run may still be using them.')
+
+
 def print_staging_branch_left(user: str, target_repo, staging_branch: str, gh_executable: str) -> None:
     """Say that the pull request is updated but its temporary branch is still on the fork."""
     print()
@@ -28,7 +38,8 @@ def print_staging_branch_left(user: str, target_repo, staging_branch: str, gh_ex
     print(f'  {ICON_WARNING} The pull request was updated, but the temporary branch')
     print(f'  "{staging_branch}" could not be deleted from your fork.')
     print('=' * 60)
-    print(f'  {ICON_INFO} It does no harm. The next run of the tool asks whether to remove it.')
+    print(f'  {ICON_INFO} It does not start a build or change the pull request.')
+    _print_later_run_note(1)
     _print_staging_delete_commands(user, target_repo, [staging_branch], gh_executable)
     print('=' * 60)
     print()
@@ -48,7 +59,9 @@ def print_leftover_branches_kept(
     for staging_branch in staging_branches:
         print(f'      {staging_branch}')
     print('=' * 60)
-    print(f'  {ICON_INFO} They do no harm, and this run goes on. A later run tries again.')
+    print(f'  {ICON_INFO} They do not start a build or change your pull request, so this run')
+    print('  goes on, and a later run tries again. If a push fails with a name conflict,')
+    print('  delete them with the commands below.')
     _print_staging_delete_commands(user, target_repo, staging_branches, gh_executable)
     print('=' * 60)
     print()
@@ -86,7 +99,9 @@ def print_abandoned_branches(
         plural = 'es' if len(staging_branches) != 1 else ''
         print(f'  {ICON_INFO} Removed the temporary branch{plural} from your fork.')
         return
-    print(f'  {ICON_WARNING} Could not remove the temporary branch from your fork:')
+    plural = 'es' if len(left) != 1 else ''
+    print(f'  {ICON_WARNING} Could not remove the temporary branch{plural} from your fork:')
     for name in left:
         print(f'      {name}')
+    _print_later_run_note(len(left))
     _print_staging_delete_commands(user, target_repo, left, gh_executable)

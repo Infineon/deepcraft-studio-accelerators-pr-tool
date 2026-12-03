@@ -307,14 +307,16 @@ What happens under the hood:
    is updated once, after the last chunk, and the side branch is then deleted.
    A single chunk goes straight to the branch, and so does a branch with no
    open pull request. If the side branch cannot be deleted, the pull request
-   is still updated and the tool prints the `gh` command that removes it. When
-the next run of the tool starts a staged push, it removes the side branches of
+   is still updated and the tool prints the `gh` command that removes it. A
+side branch left on your fork does not start a build or change the pull
+request. When the next run of the tool starts a staged push, it removes the side branches of
 the same project that are more than 24 hours old. A younger one may belong to
 a run that is still going, so the tool lists it and asks whether to delete it.
 If you answer no, it stays on the fork. When you retry after a network failure,
 the retry deletes the side branch its own failed attempt left, without asking.
 A leftover branch the tool cannot delete is listed with the `gh` command that
-removes it, and the run goes on. If you press Ctrl+C, or the run fails and you do
+removes it, and the run goes on. If a push then fails with a name conflict,
+run that command and start the tool again. If you press Ctrl+C, or the run fails and you do
 not retry, the tool first removes the side branches this run made, with one
 attempt each, or lists them with the `gh` command if it cannot.
 4. If a pull request is already **open** for that branch, the tool simply
